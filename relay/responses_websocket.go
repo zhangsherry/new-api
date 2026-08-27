@@ -22,14 +22,17 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/tidwall/sjson"
 )
 
 const (
 	responsesWSEventTypeResponseCreate = "response.create"
+	responsesWSEventTypeResponseAppend = "response.append"
 	responsesWSV2BetaHeaderValue       = "responses_websockets=2026-02-06"
 	responsesWSWriteWait               = 10 * time.Second
 	responsesWSPongWait                = 60 * time.Second
@@ -43,8 +46,11 @@ type responsesWSCreateEvent struct {
 }
 
 type responsesWSCreateRequest struct {
-	Request  dto.OpenAIResponsesRequest
-	Generate common.RawMessage
+	Request     dto.OpenAIResponsesRequest
+	Generate    common.RawMessage
+	RawEvent    common.RawMessage
+	EventType   string
+	MessageType int
 }
 
 type responsesWSErrorEvent struct {
@@ -115,7 +121,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn) *types.New
 			continue
 		}
 
-		if eventType != responsesWSEventTypeResponseCreate {
+		if eventType != responsesWSEventTypeResponseCreate && eventType != responsesWSEventTypeResponseAppend {
 			if !session.hasTarget() {
 				session.sendError("", newResponsesWSInvalidRequestError(errors.New("first responses websocket event must be response.create")))
 				continue
@@ -125,16 +131,17 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn) *types.New
 			}
 			continue
 		}
+		if eventType == responsesWSEventTypeResponseAppend && !session.hasTarget() {
+			session.sendError("", newResponsesWSInvalidRequestError(errors.New("first responses websocket event must be response.create")))
+			continue
+		}
 
 		create, eventID, err := normalizeResponsesWSCreateEvent(message)
 		if err != nil {
 			session.sendError(eventID, newResponsesWSInvalidRequestError(err))
 			continue
 		}
-		if err := helper.ValidateResponsesRequest(&create.Request); err != nil {
-			session.sendError(eventID, newResponsesWSInvalidRequestError(err))
-			continue
-		}
+		create.MessageType = messageType
 		if err := session.handleResponseCreate(create, eventID); err != nil {
 			session.sendError(eventID, err)
 		}
@@ -219,7 +226,7 @@ func normalizeResponsesWSCreateEvent(message []byte) (responsesWSCreateRequest, 
 	if err := common.Unmarshal(message, &event); err != nil {
 		return responsesWSCreateRequest{}, "", err
 	}
-	if event.Type != responsesWSEventTypeResponseCreate {
+	if event.Type != responsesWSEventTypeResponseCreate && event.Type != responsesWSEventTypeResponseAppend {
 		return responsesWSCreateRequest{}, event.EventID, fmt.Errorf("unsupported event type %q", event.Type)
 	}
 
@@ -231,7 +238,9 @@ func normalizeResponsesWSCreateEvent(message []byte) (responsesWSCreateRequest, 
 		}
 	}
 	payload := event.Request
+	var rawEvent common.RawMessage
 	if len(payload) == 0 {
+		rawEvent = message
 		if err := common.Unmarshal(message, &raw); err != nil {
 			return responsesWSCreateRequest{}, event.EventID, err
 		}
@@ -273,21 +282,24 @@ func normalizeResponsesWSCreateEvent(message []byte) (responsesWSCreateRequest, 
 	req.Stream = nil
 	req.StreamOptions = nil
 	return responsesWSCreateRequest{
-		Request:  req,
-		Generate: generate,
+		Request:   req,
+		Generate:  generate,
+		RawEvent:  rawEvent,
+		EventType: event.Type,
 	}, event.EventID, nil
 }
 
 func (s *responsesWSSession) handleResponseCreate(create responsesWSCreateRequest, eventID string) *types.NewAPIError {
 	req := create.Request
-	if s.lockedModel != "" && req.Model != s.lockedModel {
-		return types.NewErrorWithStatusCode(
-			fmt.Errorf("responses websocket connection is locked to model %q; got %q", s.lockedModel, req.Model),
-			types.ErrorCodeInvalidRequest,
-			http.StatusBadRequest,
-			types.ErrOptionWithSkipRetry(),
-		)
+	model, err := resolveResponsesWSModel(req.Model, s.lockedModel)
+	if err != nil {
+		return newResponsesWSInvalidRequestError(err)
 	}
+	req.Model = model
+	if err := helper.ValidateResponsesRequest(&req); err != nil {
+		return newResponsesWSInvalidRequestError(err)
+	}
+	create.Request = req
 
 	if s.hasCurrent() {
 		return types.NewErrorWithStatusCode(
@@ -322,10 +334,23 @@ func (s *responsesWSSession) handleResponseCreate(create responsesWSCreateReques
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
-	if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
+	if err := s.writeTarget(create.MessageType, payload); err != nil {
 		return s.handleTargetWriteFailureWithState(state, err)
 	}
 	return nil
+}
+
+func resolveResponsesWSModel(requestModel, lockedModel string) (string, error) {
+	if requestModel == "" {
+		if lockedModel == "" {
+			return "", errors.New("model is required")
+		}
+		return lockedModel, nil
+	}
+	if lockedModel != "" && requestModel != lockedModel {
+		return "", fmt.Errorf("responses websocket connection is locked to model %q; got %q", lockedModel, requestModel)
+	}
+	return requestModel, nil
 }
 
 func (s *responsesWSSession) handleControlEventWriteFailure(err error) *types.NewAPIError {
@@ -409,7 +434,7 @@ func (s *responsesWSSession) connectAndSendFirst(create responsesWSCreateRequest
 			commitRate(false)
 			return types.NewErrorWithStatusCode(errors.New("another response.create is already in progress on this websocket connection"), types.ErrorCodeInvalidRequest, http.StatusConflict, types.ErrOptionWithSkipRetry())
 		}
-		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
+		if err := s.writeTarget(create.MessageType, payload); err != nil {
 			state.refund(s.c)
 			s.clearCurrent(state)
 			s.closeTarget()
@@ -496,7 +521,7 @@ func (s *responsesWSSession) prepareCall(create responsesWSCreateRequest, commit
 		}
 	}
 
-	payload, apiErr := buildResponsesWSCreatePayload(s.c, relayInfo, req, create.Generate)
+	payload, apiErr := buildResponsesWSCreatePayload(s.c, relayInfo, req, create.Generate, create.RawEvent, create.EventType)
 	if apiErr != nil {
 		if relayInfo.Billing != nil {
 			relayInfo.Billing.Refund(s.c)
@@ -511,7 +536,7 @@ func (s *responsesWSSession) prepareCall(create responsesWSCreateRequest, commit
 	}, payload, nil
 }
 
-func buildResponsesWSCreatePayload(c *gin.Context, relayInfo *relaycommon.RelayInfo, req dto.OpenAIResponsesRequest, generate common.RawMessage) ([]byte, *types.NewAPIError) {
+func buildResponsesWSCreatePayload(c *gin.Context, relayInfo *relaycommon.RelayInfo, req dto.OpenAIResponsesRequest, generate common.RawMessage, rawEvent common.RawMessage, eventType string) ([]byte, *types.NewAPIError) {
 	relayInfo.InitChannelMeta(c)
 	request, err := common.DeepCopy(&req)
 	if err != nil {
@@ -519,6 +544,23 @@ func buildResponsesWSCreatePayload(c *gin.Context, relayInfo *relaycommon.RelayI
 	}
 	if err := helper.ModelMappedHelper(c, relayInfo, request); err != nil {
 		return nil, types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+	}
+	passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || relayInfo.ChannelSetting.PassThroughBodyEnabled
+	if eventType == responsesWSEventTypeResponseAppend && !passThrough {
+		return nil, newResponsesWSInvalidRequestError(errors.New("response.append requires request body pass-through"))
+	}
+	if passThrough && len(rawEvent) > 0 {
+		var fields map[string]common.RawMessage
+		if err := common.Unmarshal(rawEvent, &fields); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		if _, hasModel := fields["model"]; hasModel && request.Model != "" && request.Model != req.Model {
+			rawEvent, err = sjson.SetBytes(rawEvent, "model", request.Model)
+			if err != nil {
+				return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+			}
+		}
+		return rawEvent, nil
 	}
 
 	adaptor := GetAdaptor(relayInfo.ApiType)
@@ -550,19 +592,22 @@ func buildResponsesWSCreatePayload(c *gin.Context, relayInfo *relaycommon.RelayI
 		}
 	}
 
-	event, err := buildResponsesWSCreateEvent(jsonData, generate)
+	event, err := buildResponsesWSCreateEvent(jsonData, generate, eventType)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return event, nil
 }
 
-func buildResponsesWSCreateEvent(jsonData []byte, generate common.RawMessage) ([]byte, error) {
+func buildResponsesWSCreateEvent(jsonData []byte, generate common.RawMessage, eventType string) ([]byte, error) {
 	var event map[string]common.RawMessage
 	if err := common.Unmarshal(jsonData, &event); err != nil {
 		return nil, err
 	}
-	typeData, err := common.Marshal(responsesWSEventTypeResponseCreate)
+	if eventType == "" {
+		eventType = responsesWSEventTypeResponseCreate
+	}
+	typeData, err := common.Marshal(eventType)
 	if err != nil {
 		return nil, err
 	}
@@ -598,6 +643,11 @@ func dialResponsesWebSocketUpstream(c *gin.Context, adaptor relaychannel.Adaptor
 	targetHeader := http.Header{}
 	if err := adaptor.SetupRequestHeader(c, &targetHeader, info); err != nil {
 		return nil, types.NewError(fmt.Errorf("setup request header failed: %w", err), types.ErrorCodeDoRequestFailed)
+	}
+	for _, name := range []string{"X-Codex-Turn-State", "X-Codex-Turn-Metadata"} {
+		if value := strings.TrimSpace(c.Request.Header.Get(name)); value != "" {
+			targetHeader.Set(name, value)
+		}
 	}
 	headerOverride, err := relaychannel.ResolveHeaderOverride(info, c)
 	if err != nil {
@@ -656,7 +706,7 @@ func (s *responsesWSSession) startTargetReader() {
 			if err := target.SetReadDeadline(time.Now().Add(responsesWSPongWait)); err != nil {
 				logger.LogError(s.c, "responses websocket upstream read deadline failed: "+err.Error())
 				s.failCurrent()
-				_ = s.client.Close()
+				s.closeClientFromUpstream(err)
 				return
 			}
 			messageType, message, err := target.ReadMessage()
@@ -665,7 +715,7 @@ func (s *responsesWSSession) startTargetReader() {
 					logger.LogError(s.c, "responses websocket upstream read failed: "+err.Error())
 				}
 				s.failCurrent()
-				_ = s.client.Close()
+				s.closeClientFromUpstream(err)
 				return
 			}
 			s.observeUpstreamMessage(message)
@@ -677,6 +727,19 @@ func (s *responsesWSSession) startTargetReader() {
 			}
 		}
 	}()
+}
+
+func (s *responsesWSSession) closeClientFromUpstream(err error) {
+	s.closeOnce.Do(func() {
+		var closeErr *websocket.CloseError
+		if errors.As(err, &closeErr) {
+			deadline := time.Now().Add(time.Second)
+			payload := websocket.FormatCloseMessage(closeErr.Code, closeErr.Text)
+			_ = s.client.WriteControl(websocket.CloseMessage, payload, deadline)
+		}
+		s.closeTarget()
+		_ = s.client.Close()
+	})
 }
 
 func (s *responsesWSSession) observeUpstreamMessage(message []byte) {

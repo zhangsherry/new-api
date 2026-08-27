@@ -68,6 +68,78 @@ func TestNormalizeResponsesWSCreateEventFlat(t *testing.T) {
 	assert.Equal(t, "false", strings.TrimSpace(string(create.Generate)))
 	assert.Nil(t, req.Stream)
 	assert.Nil(t, req.StreamOptions)
+	assert.JSONEq(t, string(message), string(create.RawEvent))
+}
+
+func TestNormalizeResponsesWSAppendEvent(t *testing.T) {
+	message := []byte(`{
+		"type": "response.append",
+		"input": [{"type":"function_call_output","call_id":"call_1","output":"done"}],
+		"prompt_cache_key": "chat-cache"
+	}`)
+
+	create, eventID, err := normalizeResponsesWSCreateEvent(message)
+	require.NoError(t, err)
+	assert.Empty(t, eventID)
+	assert.Empty(t, create.Request.Model)
+	assert.JSONEq(t, `"chat-cache"`, string(create.Request.PromptCacheKey))
+	assert.JSONEq(t, string(message), string(create.RawEvent))
+}
+
+func TestBuildResponsesWSCreatePayloadPreservesFlatEventInPassThroughMode(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, appconstant.ContextKeyChannelType, appconstant.ChannelTypeOpenAI)
+	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, "gpt-5.3-codex")
+	common.SetContextKey(c, appconstant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+
+	raw := common.RawMessage(`{
+		"type":"response.append",
+		"input":[{"type":"message","role":"user","content":"next"}],
+		"prompt_cache_key":"chat-cache",
+		"future_cpa_field":{"enabled":true}
+	}`)
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal(raw, &req))
+	req.Model = "gpt-5.3-codex"
+	relayInfo := &relaycommon.RelayInfo{OriginModelName: req.Model}
+
+	got, apiErr := buildResponsesWSCreatePayload(c, relayInfo, req, nil, raw, responsesWSEventTypeResponseAppend)
+	require.Nil(t, apiErr)
+	assert.Equal(t, string(raw), string(got))
+}
+
+func TestBuildResponsesWSCreatePayloadMapsModelInRawPassThroughEvent(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, appconstant.ContextKeyChannelType, appconstant.ChannelTypeOpenAI)
+	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, "public-codex")
+	common.SetContextKey(c, appconstant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+	c.Set("model_mapping", `{"public-codex":"gpt-5.3-codex"}`)
+
+	raw := common.RawMessage(`{"type":"response.create","model":"public-codex","input":[],"future_cpa_field":true}`)
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal(raw, &req))
+	relayInfo := &relaycommon.RelayInfo{OriginModelName: req.Model}
+
+	got, apiErr := buildResponsesWSCreatePayload(c, relayInfo, req, nil, raw, responsesWSEventTypeResponseCreate)
+	require.Nil(t, apiErr)
+	var event map[string]any
+	require.NoError(t, common.Unmarshal(got, &event))
+	assert.Equal(t, "gpt-5.3-codex", event["model"])
+	assert.Equal(t, true, event["future_cpa_field"])
+}
+
+func TestBuildResponsesWSCreatePayloadRejectsAppendWithoutPassThrough(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, appconstant.ContextKeyChannelType, appconstant.ChannelTypeOpenAI)
+	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, "gpt-5.3-codex")
+
+	req := dto.OpenAIResponsesRequest{Model: "gpt-5.3-codex", Input: common.RawMessage(`[]`)}
+	relayInfo := &relaycommon.RelayInfo{OriginModelName: req.Model}
+
+	_, apiErr := buildResponsesWSCreatePayload(c, relayInfo, req, nil, nil, responsesWSEventTypeResponseAppend)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Contains(t, apiErr.Error(), "requires request body pass-through")
 }
 
 func TestNormalizeResponsesWSCreateEventRejectsNonBooleanGenerate(t *testing.T) {
@@ -85,13 +157,15 @@ func TestBuildResponsesWSCreateEventIsFlat(t *testing.T) {
 		"model": "gpt-5.3-codex-spark",
 		"input": "hi",
 		"store": false,
+		"prompt_cache_key": "chat-cache",
+		"previous_response_id": "resp_previous",
 		"event_id": "evt_upstream",
 		"stream": true,
 		"background": true,
 		"stream_options": {"include_usage": true}
 	}`)
 
-	got, err := buildResponsesWSCreateEvent(payload, common.RawMessage(`false`))
+	got, err := buildResponsesWSCreateEvent(payload, common.RawMessage(`false`), responsesWSEventTypeResponseCreate)
 	require.NoError(t, err)
 	var data map[string]any
 	require.NoError(t, common.Unmarshal(got, &data))
@@ -99,6 +173,8 @@ func TestBuildResponsesWSCreateEventIsFlat(t *testing.T) {
 	assert.Equal(t, "gpt-5.3-codex-spark", data["model"])
 	assert.Equal(t, "hi", data["input"])
 	assert.Equal(t, false, data["store"])
+	assert.Equal(t, "chat-cache", data["prompt_cache_key"])
+	assert.Equal(t, "resp_previous", data["previous_response_id"])
 	assert.Equal(t, false, data["generate"])
 	for _, key := range []string{"response", "event_id", "stream", "background", "stream_options"} {
 		assert.NotContains(t, data, key)
@@ -145,6 +221,34 @@ func TestResponsesWSInvalidRequestErrorUsesBadRequestStatus(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(payload, &data))
 	assert.Equal(t, http.StatusBadRequest, data.Status)
+}
+
+func TestResolveResponsesWSModel(t *testing.T) {
+	tests := []struct {
+		name         string
+		requestModel string
+		lockedModel  string
+		want         string
+		wantErr      bool
+	}{
+		{name: "first create requires model", wantErr: true},
+		{name: "first create accepts model", requestModel: "gpt-5.3-codex", want: "gpt-5.3-codex"},
+		{name: "follow-up inherits model", lockedModel: "gpt-5.3-codex", want: "gpt-5.3-codex"},
+		{name: "follow-up accepts same model", requestModel: "gpt-5.3-codex", lockedModel: "gpt-5.3-codex", want: "gpt-5.3-codex"},
+		{name: "follow-up rejects different model", requestModel: "gpt-5.3-codex-spark", lockedModel: "gpt-5.3-codex", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveResponsesWSModel(tt.requestModel, tt.lockedModel)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func TestRemoveResponsesWSTransportFields(t *testing.T) {
@@ -232,6 +336,9 @@ func TestDialResponsesWebSocketUpstreamUsesCodexV2Headers(t *testing.T) {
 	defer server.Close()
 
 	request := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	request.Header.Set("X-Codex-Turn-State", "client-turn")
+	request.Header.Set("X-Codex-Turn-Metadata", "client-metadata")
+	request.Header.Set("Session-Id", "client-session")
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = request
 	info := &relaycommon.RelayInfo{
@@ -241,6 +348,9 @@ func TestDialResponsesWebSocketUpstreamUsesCodexV2Headers(t *testing.T) {
 			ChannelType:    appconstant.ChannelTypeCodex,
 			ChannelBaseUrl: server.URL,
 			ApiKey:         `{"access_token":"access-test","account_id":"account-test"}`,
+			HeadersOverride: map[string]interface{}{
+				"X-Codex-Turn-State": "admin-turn",
+			},
 		},
 	}
 
@@ -252,6 +362,9 @@ func TestDialResponsesWebSocketUpstreamUsesCodexV2Headers(t *testing.T) {
 	assert.Equal(t, responsesWSV2BetaHeaderValue, header.Get("OpenAI-Beta"))
 	assert.Equal(t, "Bearer access-test", header.Get("Authorization"))
 	assert.Equal(t, "account-test", header.Get("ChatGPT-Account-ID"))
+	assert.Equal(t, "admin-turn", header.Get("X-Codex-Turn-State"))
+	assert.Equal(t, "client-metadata", header.Get("X-Codex-Turn-Metadata"))
+	assert.Empty(t, header.Get("Session-Id"))
 }
 
 func TestHandleTargetWriteFailureWithStateReleasesCurrentAndClearsTarget(t *testing.T) {
@@ -324,6 +437,44 @@ func TestObserveUpstreamFailureReleasesCurrent(t *testing.T) {
 			assert.Nil(t, session.getCurrent())
 			assert.Equal(t, 1, commits)
 			assert.False(t, committed)
+		})
+	}
+}
+
+func TestResponsesWSMirrorsCPACloseCodes(t *testing.T) {
+	tests := []struct {
+		name   string
+		code   int
+		reason string
+	}{
+		{name: "replay required", code: websocket.CloseServiceRestart, reason: "upstream requires HTTP replay"},
+		{name: "message too big", code: websocket.CloseMessageTooBig, reason: "context window exceeded"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			downstreamClient, downstreamServer, cleanupDownstream := newTestWebSocketPair(t)
+			defer cleanupDownstream()
+			upstreamClient, upstreamServer, cleanupUpstream := newTestWebSocketPair(t)
+			defer cleanupUpstream()
+			ginContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ginContext.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+
+			session := &responsesWSSession{
+				c:      ginContext,
+				client: downstreamServer,
+				target: upstreamClient,
+			}
+			session.startTargetReader()
+
+			payload := websocket.FormatCloseMessage(tt.code, tt.reason)
+			require.NoError(t, upstreamServer.WriteControl(websocket.CloseMessage, payload, time.Now().Add(time.Second)))
+			require.NoError(t, downstreamClient.SetReadDeadline(time.Now().Add(2*time.Second)))
+			_, _, err := downstreamClient.ReadMessage()
+			var closeErr *websocket.CloseError
+			require.ErrorAs(t, err, &closeErr)
+			assert.Equal(t, tt.code, closeErr.Code)
+			assert.Equal(t, tt.reason, closeErr.Text)
 		})
 	}
 }
